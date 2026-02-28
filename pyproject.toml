@@ -1,0 +1,15 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cosmo-jumper"
+version = "0.1.0"
+description = "A 2D space platformer"
+requires-python = ">=3.11"
+dependencies = [
+    "pygame>=2.6.0",
+]
+
+[project.scripts]
+cosmo-jumper = "cosmo_jumper:main"
