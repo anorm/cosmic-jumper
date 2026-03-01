@@ -6,6 +6,7 @@ Controls:
   Arrow Keys / WASD  - Move
   Tap Space          - Jump (double jump!)
   Hold Space (air)   - Rocket boost  🚀  (needs fuel)
+  L                  - Toggle landing gear (level 6 docking)
   Stomp enemies      - Jump on top of them
   F11                - Toggle fullscreen
   ESC                - Back to menu
@@ -190,11 +191,46 @@ def _wormhole_music_loop():
         buf.append(max(-32767, min(32767, val - spread)))  # R
     return pygame.mixer.Sound(buffer=buf)
 
+def _hurry_loop():
+    """Urgent looping cue: pulsing siren + ticking beeps while exit shrinks."""
+    dur = 1.0
+    n   = int(_SR * dur)
+    buf = array.array('h')
+    for i in range(n):
+        t = i / _SR
+        # Rising/falling siren body (continuous anxiety bed)
+        sf    = 720 + 260 * math.sin(math.tau * 1.3 * t)
+        siren = math.sin(math.tau * sf * t) * 0.34
+        # Sharp pulse train around 4.5 Hz to drive urgency
+        pulse = max(0.0, math.sin(math.tau * 4.5 * t)) ** 2
+        tick1 = math.sin(math.tau * 1280 * t) * 0.45 * pulse
+        tick2 = math.sin(math.tau * 1720 * t) * 0.30 * pulse
+        # Slight low movement so it sits over wormhole ambience
+        low   = math.sin(math.tau * 120 * t) * 0.10
+        v = siren + tick1 + tick2 + low
+        val = max(-32767, min(32767, int(v * 15000)))
+        # Narrow stereo wobble keeps motion without being distracting
+        spread = int(420 * math.sin(math.tau * 0.9 * t))
+        buf.append(max(-32767, min(32767, val + spread)))  # L
+        buf.append(max(-32767, min(32767, val - spread)))  # R
+    return pygame.mixer.Sound(buffer=buf)
+
+def _touchdown_tune():
+    """Upbeat space-cantina style loop for successful landing celebration."""
+    pattern = [
+        370, 440, 494, 587, 494, 440, 370, 330,
+        370, 494, 587, 659, 587, 494, 440, 370,
+        330, 370, 440, 494, 554, 494, 440, 370,
+        330, 370, 440, 494, 440, 392, 370, 330,
+    ]
+    return _seq(pattern, 0.155, 0.34)
+
 def build_sounds():
     if not _SOUND_OK:
         return {k: None for k in
                 ('jump1','jump2','spring','land','gem','fuel',
-                 'stomp','hit','rocket','clear','gameover','win','wormhole_music')}
+                 'stomp','hit','rocket','clear','gameover','win',
+                 'wormhole_music','hurry','gear_out','gear_in','touchdown_tune')}
     return dict(
         jump1          = _sweep(160,  400, 0.11, 0.38, 'sin', 'decay'),
         jump2          = _sweep(320,  750, 0.11, 0.38, 'sin', 'decay'),
@@ -209,6 +245,10 @@ def build_sounds():
         gameover       = _seq([440, 330, 275, 220],                 0.18, 0.38),
         win            = _seq([523, 659, 784, 1047, 784, 1047, 1319], 0.12, 0.38),
         wormhole_music = _wormhole_music_loop(),
+        hurry          = _hurry_loop(),
+        gear_out       = _sweep(260, 110, 2.00, 0.34, 'saw', 'decay'),
+        gear_in        = _sweep(120, 280, 2.00, 0.30, 'saw', 'decay'),
+        touchdown_tune = _touchdown_tune(),
     )
 
 
@@ -705,6 +745,7 @@ def draw_heart(surf, cx, cy, filled):
 # ── Wormhole: Ship ────────────────────────────────────────────────────────────
 class WormholeShip:
     W, H = 38, 22
+    GEAR_HITBOX_EXTRA = 12
 
     def __init__(self):
         self.x   = 210.0
@@ -716,12 +757,30 @@ class WormholeShip:
         self.alive    = True
         self.snd_hit  = False
         self._sparks: list = []   # (x,y,vx,vy,life,col) screen-space sparks
+        # Level 6 landing mode state
+        self.landing_mode  = False
+        self.landing_thrust= False
+        self.gear_deployed = False
+        self.gear_anim     = 0.0
+        self.angle         = 0.0
+        self.ang_v         = 0.0
+        self.landed        = False
+        self.snd_gear_out  = False
+        self.snd_gear_in   = False
 
     @property
     def rect(self):
-        return pygame.Rect(int(self.x - self.W//2), int(self.y - self.H//2), self.W, self.H)
+        r = pygame.Rect(int(self.x - self.W//2), int(self.y - self.H//2), self.W, self.H)
+        if self.landing_mode and self.gear_anim > 0.02:
+            # Landing gear contributes to collision bounds in docking mode.
+            ex = int(4 * self.gear_anim)
+            eh = int(self.GEAR_HITBOX_EXTRA * self.gear_anim)
+            return pygame.Rect(r.x - ex, r.y, r.w + ex * 2, r.h + eh)
+        return r
 
     def update(self, grav_vec, keys_held):
+        if self.landing_mode:
+            return
         THRUST = 0.30
         if keys_held[pygame.K_UP]    or keys_held[pygame.K_w] or keys_held[pygame.K_SPACE]:
             self.vy -= THRUST
@@ -757,6 +816,58 @@ class WormholeShip:
                 ec  = random.choice([(255,160,40),(255,80,10),(220,220,100),(180,60,0)])
                 self._sparks.append([ex, ey, evx, evy, random.randint(8, 18), ec])
 
+    def toggle_gear(self):
+        if self.landing_mode and not self.landed:
+            self.gear_deployed = not self.gear_deployed
+            if self.gear_deployed:
+                self.snd_gear_out = True
+            else:
+                self.snd_gear_in = True
+
+    def update_landing(self, keys_held):
+        if not self.landing_mode or not self.alive or self.landed:
+            self.landing_thrust = False
+            return
+        ROT_ACC      = 0.0038
+        MAIN_THRUST  = 0.12
+        GRAV_LAND    = 0.032
+
+        if keys_held[pygame.K_LEFT] or keys_held[pygame.K_a]:
+            self.ang_v -= ROT_ACC
+        if keys_held[pygame.K_RIGHT] or keys_held[pygame.K_d]:
+            self.ang_v += ROT_ACC
+        self.ang_v *= 0.985
+        self.ang_v = max(-0.09, min(0.09, self.ang_v))
+        self.angle += self.ang_v
+        while self.angle > math.pi:
+            self.angle -= math.tau
+        while self.angle < -math.pi:
+            self.angle += math.tau
+
+        self.landing_thrust = bool(keys_held[pygame.K_UP] or keys_held[pygame.K_w] or
+                                   keys_held[pygame.K_SPACE])
+        if self.landing_thrust:
+            ax = math.sin(self.angle) * MAIN_THRUST
+            ay = -math.cos(self.angle) * MAIN_THRUST
+            self.vx += ax
+            self.vy += ay
+
+        self.vy += GRAV_LAND
+        self.vx *= 0.995
+        self.vy *= 0.995
+        self.vx = max(-5.0, min(5.0, self.vx))
+        self.vy = max(-6.0, min(6.0, self.vy))
+        self.x += self.vx
+        self.y += self.vy
+        self.x = max(self.W, min(SCREEN_W - self.W, self.x))
+        self.y = max(self.H, min(SCREEN_H - self.H, self.y))
+        target = 1.0 if self.gear_deployed else 0.0
+        gear_step = 1.0 / (FPS * 2.0)  # 2 seconds for full travel
+        if self.gear_anim < target:
+            self.gear_anim = min(target, self.gear_anim + gear_step)
+        elif self.gear_anim > target:
+            self.gear_anim = max(target, self.gear_anim - gear_step)
+
     def hit(self):
         if self.inv > 0: return
         self.hp      -= 1
@@ -765,6 +876,46 @@ class WormholeShip:
         if self.hp <= 0: self.alive = False
 
     def draw(self, surf):
+        if self.landing_mode:
+            cx, cy = int(self.x), int(self.y)
+            ship_surf = pygame.Surface((80, 80), pygame.SRCALPHA)
+            ox, oy = 40, 40
+            body_col = (220, 230, 250)
+            dark_col = (110, 120, 145)
+            # Hull with nose at top when angle=0
+            hull = [(ox, oy-19), (ox+12, oy-6), (ox+12, oy+18),
+                    (ox-12, oy+18), (ox-12, oy-6)]
+            pygame.draw.polygon(ship_surf, body_col, hull)
+            pygame.draw.polygon(ship_surf, lerp_color(body_col, WHITE, 0.35), hull, 1)
+            pygame.draw.ellipse(ship_surf, HELMET_BLUE, (ox-7, oy-14, 14, 10))
+            pygame.draw.rect(ship_surf, dark_col, (ox-15, oy+5, 30, 12), border_radius=4)
+
+            # Animated gear extension/retraction.
+            g = self.gear_anim
+            leg_drop = int(5 + 8 * g)
+            leg_out  = int(10 + 7 * g)
+            ski_w    = int(5 + 5 * g)
+            c_leg = (200, 200, 210) if g > 0.15 else (120, 120, 130)
+            c_ski = (255, 220, 120) if g > 0.40 else (135, 130, 125)
+            pygame.draw.line(ship_surf, c_leg, (ox-10, oy+16), (ox-leg_out, oy+16+leg_drop), 3 if g > 0.25 else 2)
+            pygame.draw.line(ship_surf, c_leg, (ox+10, oy+16), (ox+leg_out, oy+16+leg_drop), 3 if g > 0.25 else 2)
+            pygame.draw.line(ship_surf, c_ski, (ox-leg_out-ski_w, oy+16+leg_drop),
+                             (ox-leg_out+ski_w, oy+16+leg_drop), 3 if g > 0.35 else 2)
+            pygame.draw.line(ship_surf, c_ski, (ox+leg_out-ski_w, oy+16+leg_drop),
+                             (ox+leg_out+ski_w, oy+16+leg_drop), 3 if g > 0.35 else 2)
+
+            if self.landing_thrust and self.alive and not self.landed:
+                for _ in range(3):
+                    fx = ox + random.randint(-5, 5)
+                    fl = random.randint(8, 17)
+                    pygame.draw.circle(ship_surf,
+                        random.choice([(255,230,90), (255,170,50), (255,90,30), WHITE]),
+                        (fx, oy+22+fl), random.randint(2, 4))
+
+            rot = pygame.transform.rotozoom(ship_surf, -math.degrees(self.angle), 1.0)
+            rr = rot.get_rect(center=(cx, cy))
+            surf.blit(rot, rr)
+            return
         # Engine sparks behind ship
         for sp in self._sparks:
             a = sp[4] / 18
@@ -798,7 +949,7 @@ class WormholeShip:
 # ── Wormhole: Tunnel ──────────────────────────────────────────────────────────
 class WormholeTunnel:
     SEG_W     = 20    # world pixels per segment
-    TOTAL_LEN = {4: 10000, 5: 13000}
+    TOTAL_LEN = {4: 10000, 5: 13000, 6: 4200}
 
     def __init__(self, level_num):
         self.level_num  = level_num
@@ -820,6 +971,8 @@ class WormholeTunnel:
         cy += math.sin(t * 2.1) * 65 + math.sin(t * 4.7 + 1.3) * 28
         if self.level_num == 5:
             cy += math.sin(t * 8.1 + 2.7) * 35   # more erratic
+        elif self.level_num == 6:
+            cy += math.sin(t * 5.1 + 0.7) * 18
         cy = max(110, min(SCREEN_H - 110, cy))
         progress  = min(1.0, idx * self.SEG_W / self._total)
         base_hw   = (165 - progress * 55) if self.level_num == 4 else (125 - progress * 45)
@@ -905,19 +1058,7 @@ class WormholeTunnel:
                 c = (la, la, min(255, la + 60))
                 pygame.draw.line(surf, c, (int(lx), int(ly)), (int(lx + ll), int(ly)), 1)
 
-        # Progress-end portal ring when close to finish
-        prog = self.progress
-        if prog > 0.90:
-            alpha_ring = int((prog - 0.90) / 0.10 * 255)
-            ring_x = int(SCREEN_W * 0.85)
-            cy_end, hw_end = self._lookup(ring_x + self.scroll)
-            ring_r = int(hw_end * 0.7)
-            t_tick = pygame.time.get_ticks() * 0.003
-            rc = (int(80 + 80*math.sin(t_tick)),
-                  min(255, int(200 + 55*math.cos(t_tick))),
-                  int(180 + 60*math.sin(t_tick + 1)))
-            pygame.draw.circle(surf, rc, (ring_x, int(cy_end)), ring_r, 4)
-            pygame.draw.circle(surf, WHITE, (ring_x, int(cy_end)), ring_r - 6, 1)
+        # End-goal ring is drawn and controlled by WormholeLevel.
 
 
 # ── Wormhole: Level controller ────────────────────────────────────────────────
@@ -926,6 +1067,7 @@ class WormholeLevel:
     _GRAV = {
         4: ('constant',  0.0,   0.13),   # (mode, base_angle, magnitude)
         5: ('rotating',  0.0,   0.13),   # angle rotates over time
+        6: ('constant',  0.0,   0.12),
     }
 
     def __init__(self, level_num):
@@ -937,6 +1079,33 @@ class WormholeLevel:
         self._grav_mode  = mode
         self._grav_base  = base
         self._grav_mag   = mag
+        # End-goal circle: must be entered to finish wormhole levels.
+        self._goal_started  = False
+        self._goal_success  = False
+        self._goal_failed   = False
+        self._goal_radius   = 0.0
+        self._goal_shrink   = 0.0
+        self._doom_timer    = 0
+        self.phase          = "tunnel"
+        self.planet_cx      = 650
+        self.planet_cy      = 980
+        self.planet_r       = 520
+        self.landing_pad    = pygame.Rect(560, 500, 230, 16)
+        self._align_pad_to_planet()
+        self.landing_msg    = ""
+        self._land_fx_timer = 0
+        self._land_fx_dur   = FPS * 5
+        self.snd_touchdown  = False
+
+    def _planet_surface_y(self, x):
+        dx = x - self.planet_cx
+        inside = max(0.0, self.planet_r * self.planet_r - dx * dx)
+        return int(self.planet_cy - math.sqrt(inside))
+
+    def _align_pad_to_planet(self):
+        cx = self.landing_pad.centerx
+        y = self._planet_surface_y(cx)
+        self.landing_pad.y = y - self.landing_pad.h
 
     def gravity(self):
         if self._grav_mode == 'rotating':
@@ -946,7 +1115,34 @@ class WormholeLevel:
         return (math.cos(angle) * self._grav_mag,
                 math.sin(angle) * self._grav_mag)
 
-    def update(self, keys_held, particles):
+    def toggle_landing_gear(self):
+        if self.phase == "landing":
+            self.ship.toggle_gear()
+
+    def _enter_landing_phase(self):
+        self.phase = "landing"
+        self.ship.landing_mode = True
+        self.ship.gear_deployed = False
+        self.ship.gear_anim = 0.0
+        self.ship.landed = False
+        self.ship.x = float(SCREEN_W * 0.28)
+        self.ship.y = float(SCREEN_H * 0.26)
+        self.ship.vx = 0.8
+        self.ship.vy = 0.2
+        self.ship.angle = 0.45
+        self.ship.ang_v = 0.0
+        self.landing_msg = "Deploy gear (L), keep upright, and land softly."
+
+    def start_landing_phase(self):
+        if self.level_num != 6:
+            return
+        self._goal_started = True
+        self._goal_success = True
+        self._goal_failed = False
+        self._goal_radius = 0.0
+        self._enter_landing_phase()
+
+    def _update_tunnel(self, keys_held, particles):
         self._grav_t += 1.0 / FPS
         self.tunnel.update()
         gv = self.gravity()
@@ -972,19 +1168,198 @@ class WormholeLevel:
                     random.choice([(255,160,50),(255,80,20),(200,200,255)]),
                     size=4, life=36))
 
+        # Start the shrinking exit circle once traversal reaches the end.
+        if not self._goal_started and self.tunnel.complete:
+            self._goal_started = True
+            ring_x = int(SCREEN_W * 0.85)
+            _, hw_end = self.tunnel._lookup(ring_x + self.tunnel.scroll)
+            self._goal_radius = max(16.0, hw_end * 0.7)
+            # Always give the player a full 10 seconds before the circle vanishes.
+            self._goal_shrink = self._goal_radius / (FPS * 10.0)
+
+        if self._goal_started and not self._goal_success:
+            ring_x = int(SCREEN_W * 0.85)
+            ring_y, _ = self.tunnel._lookup(ring_x + self.tunnel.scroll)
+            if not self._goal_failed:
+                dx = self.ship.x - ring_x
+                dy = self.ship.y - ring_y
+                if math.hypot(dx, dy) <= self._goal_radius:
+                    self._goal_success = True
+                    if self.level_num == 6:
+                        self._enter_landing_phase()
+                else:
+                    self._goal_radius = max(0.0, self._goal_radius - self._goal_shrink)
+                    if self._goal_radius <= 0.0:
+                        self._goal_failed = True
+
+        # Missed circle: trapped in wormhole and slowly dies.
+        if self._goal_failed and self.ship.alive:
+            self._doom_timer += 1
+            if self._doom_timer >= int(FPS * 2.2):
+                self._doom_timer = 0
+                self.ship.inv = 0
+                self.ship.hit()
+
+    def _update_landing(self, keys_held, particles):
+        if self.ship.landed:
+            self._land_fx_timer = max(0, self._land_fx_timer - 1)
+            # Celebration effects: smoke jets + bright spark showers.
+            pad = self.landing_pad
+            sx = int(self.ship.x)
+            sy = int(self.ship.y + self.ship.H * 0.45)
+            if self._land_fx_timer % 2 == 0:
+                for _ in range(3):
+                    particles.append(Particle(
+                        sx + random.randint(-10, 10),
+                        sy + random.randint(-2, 4),
+                        random.choice([(160,170,185),(130,145,165),(190,200,215)]),
+                        vx=random.uniform(-0.8, 0.8),
+                        vy=random.uniform(-1.9, -0.4),
+                        size=random.randint(4, 7),
+                        life=random.randint(28, 48)
+                    ))
+            if self._land_fx_timer % 4 == 0:
+                for _ in range(5):
+                    particles.append(Particle(
+                        random.randint(pad.left + 6, pad.right - 6),
+                        pad.top - random.randint(2, 12),
+                        random.choice([(255,210,90),(120,255,190),(140,220,255),(255,130,90)]),
+                        vx=random.uniform(-2.6, 2.6),
+                        vy=random.uniform(-4.2, -1.0),
+                        size=random.randint(2, 5),
+                        life=random.randint(24, 42)
+                    ))
+            return
+
+        self.ship.update_landing(keys_held)
+        pad = self.landing_pad
+        hit_r = self.ship.rect
+
+        # Keep ship in playable area.
+        if hit_r.top > SCREEN_H + 70 or hit_r.right < -40 or hit_r.left > SCREEN_W + 40:
+            self.ship.alive = False
+            return
+
+        # Contact check against landing pad plane.
+        touching = (hit_r.bottom >= pad.top and hit_r.right >= pad.left and hit_r.left <= pad.right)
+        if not touching:
+            return
+
+        speed = math.hypot(self.ship.vx, self.ship.vy)
+        upright = abs(self.ship.angle) <= math.radians(12)
+        stable_spin = abs(self.ship.ang_v) <= 0.035
+        inside_pad = (pad.left + 24) <= self.ship.x <= (pad.right - 24)
+        soft = (speed <= 2.05 and abs(self.ship.vy) <= 1.80)
+        gear_ok = self.ship.gear_anim >= 0.92
+
+        if gear_ok and upright and stable_spin and inside_pad and soft:
+            self.ship.landed = True
+            self.ship.landing_thrust = False
+            self.ship.vx = 0.0
+            self.ship.vy = 0.0
+            self.ship.ang_v = 0.0
+            self.ship.angle = 0.0
+            self.ship.y = (pad.top - self.ship.H * 0.5 -
+                           WormholeShip.GEAR_HITBOX_EXTRA)
+            self._land_fx_timer = self._land_fx_dur
+            self.snd_touchdown = True
+            self.landing_msg = "Touchdown confirmed."
+        else:
+            self.ship.alive = False
+            self.ship.snd_hit = True
+            for _ in range(24):
+                particles.append(Particle(int(self.ship.x), int(self.ship.y),
+                    random.choice([(255,200,80), (255,90,40), (220,220,255)]),
+                    size=5, life=34))
+
+    def update(self, keys_held, particles):
+        if self.phase == "landing":
+            self._update_landing(keys_held, particles)
+            return
+        self._update_tunnel(keys_held, particles)
+
     @property
-    def complete(self): return self.tunnel.complete
+    def complete(self):
+        if self.level_num == 6:
+            return self.ship.landed and self._land_fx_timer <= 0
+        return self._goal_success
 
     def draw(self, surf, cam_zero, particles):
+        if self.phase == "landing":
+            surf.fill((4, 7, 16))
+            t = pygame.time.get_ticks() * 0.001
+            for i in range(70):
+                sx = (i * 73 + 19) % SCREEN_W
+                sy = (i * 41 + 33) % SCREEN_H
+                br = int(120 + 90 * math.sin(t + i * 0.7))
+                pygame.draw.circle(surf, (br, br, br), (sx, sy), 1 if i % 3 else 2)
+            # Planet body beneath the landing platform.
+            pygame.draw.circle(surf, (42, 58, 86), (self.planet_cx, self.planet_cy), self.planet_r)
+            pygame.draw.circle(surf, (62, 80, 112), (self.planet_cx - 36, self.planet_cy - 24),
+                               self.planet_r - 34, 24)
+            pygame.draw.circle(surf, (84, 108, 148), (self.planet_cx - 72, self.planet_cy - 50),
+                               self.planet_r - 72, 14)
+            for ox, oy, rr in ((-210, -132, 34), (-40, -98, 22), (130, -150, 28), (225, -82, 20)):
+                pygame.draw.circle(surf, (34, 48, 72), (self.planet_cx + ox, self.planet_cy + oy), rr)
+
+            pad = self.landing_pad
+            # Local planetary surface crest under pad.
+            surface_pts = []
+            sx0 = max(0, pad.left - 70)
+            sx1 = min(SCREEN_W, pad.right + 70)
+            for sx in range(sx0, sx1 + 1, 8):
+                surface_pts.append((sx, self._planet_surface_y(sx)))
+            if len(surface_pts) >= 2:
+                pygame.draw.lines(surf, (132, 172, 220), False, surface_pts, 3)
+                shade = [(surface_pts[0][0], SCREEN_H)] + surface_pts + [(surface_pts[-1][0], SCREEN_H)]
+                pygame.draw.polygon(surf, (36, 50, 72), shade)
+
+            pygame.draw.rect(surf, (65, 78, 95), pad, border_radius=4)
+            pygame.draw.rect(surf, (170, 190, 210), pad, 2, border_radius=4)
+            pygame.draw.line(surf, (120, 220, 140), (pad.left + 15, pad.top - 3),
+                             (pad.right - 15, pad.top - 3), 2)
+            for x in range(pad.left + 30, pad.right, 34):
+                pygame.draw.line(surf, (90, 105, 125), (x, pad.top), (x + 8, pad.bottom), 1)
+            if self.ship.landed and self._land_fx_timer > 0:
+                glow = pygame.Surface((pad.w + 120, 80), pygame.SRCALPHA)
+                a = 120 + int(70 * math.sin(pygame.time.get_ticks() * 0.012))
+                pygame.draw.ellipse(glow, (120, 255, 180, a), (0, 22, pad.w + 120, 36))
+                surf.blit(glow, (pad.x - 60, pad.y - 30))
+                title = pygame.font.Font(None, 68).render("TOUCHDOWN!", True, (140, 255, 200))
+                sub = pygame.font.Font(None, 34).render("Landing successful", True, (220, 245, 255))
+                surf.blit(title, (SCREEN_W//2 - title.get_width()//2, 88))
+                surf.blit(sub, (SCREEN_W//2 - sub.get_width()//2, 146))
+                # Circular celebratory arcs around ship.
+                cx, cy = int(self.ship.x), int(self.ship.y)
+                for i, col in enumerate(((120,255,200), (140,220,255), (255,220,120))):
+                    rr = 34 + i * 12 + int(3 * math.sin(pygame.time.get_ticks() * 0.007 + i))
+                    pygame.draw.circle(surf, col, (cx, cy), rr, 2)
+            for p in particles:
+                p.draw(surf, cam_zero)
+            self.ship.draw(surf)
+            return
+
         self.tunnel.draw(surf)
+        if self._goal_started and not self._goal_success and self._goal_radius > 0:
+            ring_x = int(SCREEN_W * 0.85)
+            ring_y, _ = self.tunnel._lookup(ring_x + self.tunnel.scroll)
+            t_tick = pygame.time.get_ticks() * 0.004
+            rc = (int(90 + 80*math.sin(t_tick)),
+                  min(255, int(190 + 65*math.cos(t_tick))),
+                  int(170 + 70*math.sin(t_tick + 0.8)))
+            pygame.draw.circle(surf, rc, (ring_x, int(ring_y)), int(self._goal_radius), 4)
+            if self._goal_radius > 8:
+                pygame.draw.circle(surf, WHITE, (ring_x, int(ring_y)),
+                                   int(self._goal_radius - 6), 1)
         # Screen-space particles (cam_zero has x=0,y=0 → identity transform)
-        for p in particles: p.draw(surf, cam_zero)
+        for p in particles:
+            p.draw(surf, cam_zero)
         self.ship.draw(surf)
 
 
 # ── Main game class ───────────────────────────────────────────────────────────
 class Game:
-    TOTAL_LEVELS      = 5
+    TOTAL_LEVELS      = 6
     WORMHOLE_FROM_LVL = 4   # levels ≥ this are wormhole mode
 
     # Static metadata for the level-select screen
@@ -994,6 +1369,7 @@ class Game:
         3: dict(name="NEBULA\nDRIFT",      kind="PLATFORM", diff=3, accent=(80,42,96)),
         4: dict(name="WORMHOLE\nSECTOR 1", kind="WORMHOLE", diff=3, accent=(60,30,110)),
         5: dict(name="WORMHOLE\nSECTOR 2", kind="WORMHOLE", diff=4, accent=(80,20,120)),
+        6: dict(name="DOCKING\nTRIAL",     kind="LANDER",   diff=4, accent=(80,90,130)),
     }
 
     def __init__(self, debug_mode: bool = False):
@@ -1015,7 +1391,10 @@ class Game:
         self.sounds = build_sounds()
         self.rocket_ch    = pygame.mixer.Channel(7) if _SOUND_OK else None
         self.music_ch     = pygame.mixer.Channel(6) if _SOUND_OK else None
+        self.hurry_ch     = pygame.mixer.Channel(5) if _SOUND_OK else None
+        self.celebr_ch    = pygame.mixer.Channel(4) if _SOUND_OK else None
         self._was_boosting= False
+        self._start_landing_direct = False
         self.wormhole: WormholeLevel | None = None
         self._cam_zero = Camera()   # identity camera for wormhole screen-space particles
 
@@ -1070,7 +1449,11 @@ class Game:
         self.intro_timer   = 210
         self.wind_t        = 0.0
         self._was_boosting = False
+        start_landing_direct = self._start_landing_direct
+        self._start_landing_direct = False
         if self.rocket_ch: self.rocket_ch.stop()
+        if self.hurry_ch:  self.hurry_ch.stop()
+        if self.celebr_ch: self.celebr_ch.stop()
 
         if self.level_num >= self.WORMHOLE_FROM_LVL:
             self.wormhole = WormholeLevel(self.level_num)
@@ -1081,6 +1464,8 @@ class Game:
             snd = self.sounds.get('wormhole_music')
             if self.music_ch and snd:
                 self.music_ch.play(snd, loops=-1, fade_ms=1500)
+            if self.level_num == 6 and start_landing_direct:
+                self.wormhole.start_landing_phase()
         else:
             self.wormhole = None
             if self.music_ch: self.music_ch.fadeout(800)
@@ -1179,22 +1564,32 @@ class Game:
 
         self._blit_text(self.font_lg, "SELECT  LEVEL", (120, 255, 200), SCREEN_W // 2, 28)
         if self.debug_mode:
-            d = self.font_sm.render("DEBUG MODE — all levels unlocked", True, (255, 200, 60))
+            d = self.font_sm.render("DEBUG MODE — all levels unlocked + direct L6 landing",
+                                    True, (255, 200, 60))
             self.screen.blit(d, (SCREEN_W//2 - d.get_width()//2, 74))
 
         CARD_W, CARD_H = 140, 158
         GAP             = 14
-        total_w = self.TOTAL_LEVELS * CARD_W + (self.TOTAL_LEVELS - 1) * GAP
+        slot_count = self.TOTAL_LEVELS + (1 if self.debug_mode else 0)
+        total_w = slot_count * CARD_W + (slot_count - 1) * GAP
         ox = (SCREEN_W - total_w) // 2
         oy = 100
 
         pulse = 0.5 + 0.5 * math.sin(t * 3.5)
 
-        for i in range(self.TOTAL_LEVELS):
-            lvl     = i + 1
-            info    = self._LEVEL_INFO[lvl]
-            locked  = lvl > self.max_unlocked
-            sel     = lvl == self.sel_level
+        debug_landing_slot = self.TOTAL_LEVELS + 1
+        for i in range(slot_count):
+            lvl = i + 1
+            is_debug_landing = self.debug_mode and lvl == debug_landing_slot
+            if is_debug_landing:
+                info = dict(name="LEVEL 6\nLANDING", kind="DEBUG", diff=4, accent=(110,140,170))
+                locked = False
+                num_text = "6L"
+            else:
+                info = self._LEVEL_INFO[lvl]
+                locked = lvl > self.max_unlocked
+                num_text = str(lvl)
+            sel = lvl == self.sel_level
             cx      = ox + i * (CARD_W + GAP)
             cr      = pygame.Rect(cx, oy, CARD_W, CARD_H)
             accent  = info['accent']
@@ -1216,7 +1611,7 @@ class Game:
             num_col = (lerp_color((200,180,80),(255,230,80),pulse)
                        if sel and not locked else
                        (180, 160, 220) if not locked else (60, 58, 78))
-            n_s = self.font_lg.render(str(lvl), True, num_col)
+            n_s = self.font_lg.render(num_text, True, num_col)
             self.screen.blit(n_s, (cx + CARD_W//2 - n_s.get_width()//2, oy + 16))
 
             # Name (two lines)
@@ -1226,7 +1621,12 @@ class Game:
                 self.screen.blit(ls, (cx + CARD_W//2 - ls.get_width()//2, oy + 62 + li*19))
 
             # Kind badge
-            kc = ((70,160,255) if info['kind']=='PLATFORM' else (155,70,255)) if not locked else (45,42,65)
+            if info['kind'] == 'PLATFORM':
+                kc = (70,160,255) if not locked else (45,42,65)
+            elif info['kind'] == 'DEBUG':
+                kc = (150,220,255) if not locked else (45,42,65)
+            else:
+                kc = (155,70,255) if not locked else (45,42,65)
             ks = self.font_sm.render(info['kind'], True, kc)
             self.screen.blit(ks, (cx + CARD_W//2 - ks.get_width()//2, oy + 106))
 
@@ -1261,7 +1661,7 @@ class Game:
         if self.sel_level > 1:
             a = self.font_xl.render("<", True, arr_col)
             self.screen.blit(a, (ox - a.get_width() - 6, oy + CARD_H//2 - a.get_height()//2))
-        if self.sel_level < self.TOTAL_LEVELS:
+        if self.sel_level < slot_count:
             a = self.font_xl.render(">", True, arr_col)
             self.screen.blit(a, (ox + total_w + 6, oy + CARD_H//2 - a.get_height()//2))
 
@@ -1287,6 +1687,7 @@ class Game:
             (SPRING_GREEN,"Spring platforms", WHITE,"— mega bounce!"),
             (ENEMY_PINK, "Stomp enemies",     WHITE,"— 20 pts"),
             (PORTAL_CYAN,"EXIT portal",       WHITE,"— next level"),
+            ((180,210,255),"Level 6: press L",WHITE,"— deploy landing gear"),
         ]
         y=220
         for lc,lbl,rc,desc in lines:
@@ -1404,15 +1805,43 @@ class Game:
     def _update_wormhole(self):
         keys = pygame.key.get_pressed()
         self.wormhole.update(keys, self.particles)
+        if self.wormhole.snd_touchdown:
+            self.wormhole.snd_touchdown = False
+            if self.music_ch:
+                self.music_ch.fadeout(1000)
+            tune = self.sounds.get('touchdown_tune')
+            if self.celebr_ch and tune:
+                self.celebr_ch.play(tune, loops=-1, fade_ms=120)
+        if self.wormhole.ship.snd_gear_out:
+            self.wormhole.ship.snd_gear_out = False
+            self._play('gear_out')
+        if self.wormhole.ship.snd_gear_in:
+            self.wormhole.ship.snd_gear_in = False
+            self._play('gear_in')
+        # Urgency loop plays exactly while the exit circle is actively shrinking.
+        hurry_active = (self.wormhole._goal_started and
+                        not self.wormhole._goal_success and
+                        not self.wormhole._goal_failed and
+                        self.wormhole._goal_radius > 0)
+        snd_hurry = self.sounds.get('hurry')
+        if self.hurry_ch and snd_hurry:
+            if hurry_active and not self.hurry_ch.get_busy():
+                self.hurry_ch.play(snd_hurry, loops=-1, fade_ms=70)
+            elif not hurry_active and self.hurry_ch.get_busy():
+                self.hurry_ch.fadeout(120)
         # Hit sound
         if self.wormhole.ship.snd_hit:
             self.wormhole.ship.snd_hit = False
             self._play('hit')
         if not self.wormhole.ship.alive:
+            if self.hurry_ch: self.hurry_ch.fadeout(120)
+            if self.celebr_ch: self.celebr_ch.fadeout(250)
             if self.music_ch: self.music_ch.fadeout(600)
             self.high_score = max(self.high_score, self.score)
             self._play('gameover'); self.state = "game_over"
         elif self.wormhole.complete:
+            if self.hurry_ch: self.hurry_ch.fadeout(120)
+            if self.celebr_ch: self.celebr_ch.fadeout(400)
             if self.level_num >= self.TOTAL_LEVELS:
                 if self.music_ch: self.music_ch.fadeout(800)
                 self.high_score = max(self.high_score, self.score)
@@ -1420,22 +1849,124 @@ class Game:
             else:
                 self._play('clear'); self.state = "level_clear"
 
+        for p in self.particles:
+            p.update()
+        self.particles = [p for p in self.particles if p.life > 0]
+
+    def _draw_ship_telemetry(self):
+        wh = self.wormhole
+        if not wh:
+            return
+        if wh.phase != "landing":
+            return
+        ship = wh.ship
+        sw, sh = 320, 182
+        sx, sy = SCREEN_W - (sw + 18), 56
+
+        panel = pygame.Surface((sw, sh), pygame.SRCALPHA)
+        panel.fill((10, 18, 30, 175))
+        self.screen.blit(panel, (sx, sy))
+        pygame.draw.rect(self.screen, (95, 145, 200), (sx, sy, sw, sh), 2, border_radius=9)
+        pygame.draw.rect(self.screen, (24, 40, 58), (sx + 6, sy + 6, sw - 12, sh - 12), 1, border_radius=7)
+
+        title = self.font_sm.render("LANDING INSTRUMENTS", True, (130, 230, 255))
+        self.screen.blit(title, (sx + 10, sy + 8))
+
+        def draw_safe_gauge(cx, cy, r, label, v_ratio, ok):
+            # v_ratio: 1.0 == exact gameplay threshold, >1.0 unsafe.
+            max_scale = 2.0
+            safe_frac = 1.0 / max_scale
+            a0 = math.radians(150)
+            sweep = math.radians(240)
+
+            pygame.draw.circle(self.screen, (22, 34, 48), (cx, cy), r + 7)
+            pygame.draw.circle(self.screen, (70, 98, 126), (cx, cy), r + 7, 2)
+            pygame.draw.circle(self.screen, (10, 16, 26), (cx, cy), r + 1)
+
+            for i in range(56):
+                t0 = i / 56.0
+                t1 = (i + 1) / 56.0
+                ang0 = a0 + sweep * t0
+                ang1 = a0 + sweep * t1
+                col = (110, 255, 170) if t0 <= safe_frac else (255, 110, 90)
+                p0 = (cx + int(math.cos(ang0) * (r - 5)), cy + int(math.sin(ang0) * (r - 5)))
+                p1 = (cx + int(math.cos(ang1) * (r - 5)), cy + int(math.sin(ang1) * (r - 5)))
+                pygame.draw.line(self.screen, col, p0, p1, 3)
+
+            th_ang = a0 + sweep * safe_frac
+            th0 = (cx + int(math.cos(th_ang) * (r - 10)), cy + int(math.sin(th_ang) * (r - 10)))
+            th1 = (cx + int(math.cos(th_ang) * (r + 2)), cy + int(math.sin(th_ang) * (r + 2)))
+            pygame.draw.line(self.screen, WHITE, th0, th1, 2)
+
+            n = max(0.0, min(1.0, v_ratio / max_scale))
+            needle_ang = a0 + sweep * n
+            tip = (cx + int(math.cos(needle_ang) * (r - 9)),
+                   cy + int(math.sin(needle_ang) * (r - 9)))
+            needle_col = (120, 255, 170) if ok else (255, 95, 80)
+            pygame.draw.line(self.screen, needle_col, (cx, cy), tip, 3)
+            pygame.draw.circle(self.screen, (220, 230, 245), (cx, cy), 4)
+            pygame.draw.circle(self.screen, (40, 55, 72), (cx, cy), 2)
+
+            ls = self.font_sm.render(label, True, (200, 220, 245))
+            self.screen.blit(ls, (cx - ls.get_width() // 2, cy + r + 10))
+            ss = self.font_sm.render("SAFE" if ok else "UNSAFE", True,
+                                     (120, 255, 170) if ok else (255, 110, 90))
+            self.screen.blit(ss, (cx - ss.get_width() // 2, cy - r - 20))
+
+        # Use the exact landing-check thresholds for visual truthfulness.
+        tilt_ratio  = abs(math.degrees(ship.angle)) / 12.0
+        rot_ratio   = tilt_ratio
+        rot_ok      = rot_ratio <= 1.0
+
+        speed       = math.hypot(ship.vx, ship.vy)
+        speed_ratio = speed / 2.05
+        vspd_ratio  = abs(ship.vy) / 1.80
+        soft_ratio  = max(speed_ratio, vspd_ratio)
+        soft_ok     = soft_ratio <= 1.0
+
+        draw_safe_gauge(sx + 86,  sy + 98, 46, "ROTATION", rot_ratio, rot_ok)
+        draw_safe_gauge(sx + 234, sy + 98, 46, "SPEED",    soft_ratio, soft_ok)
+
     def _draw_wormhole_hud(self):
         ship = self.wormhole.ship
         # Hearts
         for i in range(3): draw_heart(self.screen, 28+i*36, 28, i < ship.hp)
-        # Progress bar
-        prog = self.wormhole.tunnel.progress
-        pw, ph, px, py = 200, 10, SCREEN_W//2 - 100, 14
-        pygame.draw.rect(self.screen, (30,25,40), (px,py,pw,ph), border_radius=5)
-        if prog > 0:
-            pc = lerp_color((100,50,200),(80,255,200), prog)
-            pygame.draw.rect(self.screen, pc, (px, py, max(6,int(pw*prog)), ph), border_radius=5)
-        pygame.draw.rect(self.screen, (80,70,100), (px,py,pw,ph), 2, border_radius=5)
-        sector = self.level_num - self.WORMHOLE_FROM_LVL + 1
-        lv = self.font_sm.render(f"WORMHOLE  SECTOR {sector}  —  {int(prog*100)}% traversed",
-                                 True, (180,180,255))
-        self.screen.blit(lv, (SCREEN_W//2 - lv.get_width()//2, 28))
+        if self.wormhole.phase == "landing":
+            lv = self.font_sm.render("DOCKING  PHASE  —  deploy gear with L", True, (190, 210, 255))
+            self.screen.blit(lv, (SCREEN_W//2 - lv.get_width()//2, 16))
+            if ship.gear_deployed and ship.gear_anim < 0.98:
+                gear_col = (255, 220, 120)
+                gear_lbl = "GEAR: DEPLOYING"
+            elif (not ship.gear_deployed) and ship.gear_anim > 0.02:
+                gear_col = (255, 170, 110)
+                gear_lbl = "GEAR: RETRACTING"
+            elif ship.gear_anim >= 0.98:
+                gear_col = (120, 255, 170)
+                gear_lbl = "GEAR: DEPLOYED"
+            else:
+                gear_col = (255, 170, 110)
+                gear_lbl = "GEAR: RETRACTED"
+            gs = self.font_sm.render(gear_lbl, True, gear_col)
+            self.screen.blit(gs, (SCREEN_W//2 - gs.get_width()//2, 38))
+            speed = math.hypot(ship.vx, ship.vy)
+            sp = self.font_sm.render(f"SPEED {speed:.2f}   TILT {abs(math.degrees(ship.angle)):.1f}°",
+                                     True, (220, 220, 230))
+            self.screen.blit(sp, (SCREEN_W//2 - sp.get_width()//2, 58))
+            hint = self.font_sm.render("Land softly, upright, and centered on the pad.", True, (170, 190, 210))
+            self.screen.blit(hint, (SCREEN_W//2 - hint.get_width()//2, 80))
+        else:
+            # Progress bar
+            prog = self.wormhole.tunnel.progress
+            pw, ph, px, py = 200, 10, SCREEN_W//2 - 100, 14
+            pygame.draw.rect(self.screen, (30,25,40), (px,py,pw,ph), border_radius=5)
+            if prog > 0:
+                pc = lerp_color((100,50,200),(80,255,200), prog)
+                pygame.draw.rect(self.screen, pc, (px, py, max(6,int(pw*prog)), ph), border_radius=5)
+            pygame.draw.rect(self.screen, (80,70,100), (px,py,pw,ph), 2, border_radius=5)
+            sector = self.level_num - self.WORMHOLE_FROM_LVL + 1
+            lv = self.font_sm.render(f"WORMHOLE  SECTOR {sector}  —  {int(prog*100)}% traversed",
+                                     True, (180,180,255))
+            self.screen.blit(lv, (SCREEN_W//2 - lv.get_width()//2, 28))
         # Score
         sc = self.font_md.render(f"SCORE: {self.score}", True, WHITE)
         self.screen.blit(sc, (SCREEN_W - sc.get_width() - 18, 14))
@@ -1457,6 +1988,10 @@ class Game:
             h = self.font_sm.render("ARROWS / WASD / Space — Thrust", True,
                                     (int(160*a/255), int(160*a/255), int(220*a/255)))
             self.screen.blit(h, (SCREEN_W//2 - h.get_width()//2, SCREEN_H - 26))
+        if self.wormhole._goal_failed and self.wormhole.ship.alive:
+            msg = self.font_sm.render("MISSED THE EXIT — LOST IN THE WORMHOLE", True, (255, 90, 90))
+            self.screen.blit(msg, (SCREEN_W//2 - msg.get_width()//2, 48))
+        self._draw_ship_telemetry()
         fs = self.font_sm.render("F11: toggle fullscreen", True, (80,80,100))
         self.screen.blit(fs, (SCREEN_W - fs.get_width() - 8, SCREEN_H - 20))
 
@@ -1466,9 +2001,10 @@ class Game:
         dim.fill((0, 0, 10, min(160, self.intro_timer * 2)))
         self.screen.blit(dim, (0, 0))
         sector = self.level_num - self.WORMHOLE_FROM_LVL + 1
-        titles = {4: "WORMHOLE  SECTOR  1", 5: "WORMHOLE  SECTOR  2"}
+        titles = {4: "WORMHOLE  SECTOR  1", 5: "WORMHOLE  SECTOR  2", 6: "WORMHOLE  DOCKING  RUN"}
         subs   = {4: "Gravity is pulling you down — thrust to survive!",
-                  5: "Gravity rotates — stay alert, pilot!"}
+                  5: "Gravity rotates — stay alert, pilot!",
+                  6: "Enter the circle, then deploy gear (L) and land softly."}
         self._blit_text(self.font_xl, titles.get(self.level_num,"WORMHOLE"),
                         lerp_color((180,80,255), WHITE, 0.25), SCREEN_W//2, 210)
         self._blit_text(self.font_md, subs.get(self.level_num,""), (200,160,255), SCREEN_W//2, 295)
@@ -1507,6 +2043,7 @@ class Game:
                     if k==pygame.K_ESCAPE:
                         if self.rocket_ch: self.rocket_ch.stop()
                         if self.music_ch:  self.music_ch.fadeout(400)
+                        if self.celebr_ch: self.celebr_ch.fadeout(300)
                         if self.state == "level_select":
                             self.state="menu"; continue
                         self.state="menu"; self.score=0; self.level_num=1
@@ -1518,18 +2055,32 @@ class Game:
                             self.state="level_select"
 
                     elif self.state=="level_select":
+                        slot_count = self.TOTAL_LEVELS + (1 if self.debug_mode else 0)
+                        debug_landing_slot = self.TOTAL_LEVELS + 1
                         if k in (pygame.K_LEFT, pygame.K_a):
                             self.sel_level=max(1, self.sel_level-1)
                         elif k in (pygame.K_RIGHT, pygame.K_d):
-                            self.sel_level=min(self.TOTAL_LEVELS, self.sel_level+1)
+                            self.sel_level=min(slot_count, self.sel_level+1)
                         elif k in (pygame.K_SPACE, pygame.K_RETURN):
-                            if self.sel_level<=self.max_unlocked:
-                                self.score=0; self.level_num=self.sel_level
+                            can_play = (self.sel_level <= self.max_unlocked) or (
+                                self.debug_mode and self.sel_level == debug_landing_slot
+                            )
+                            if can_play:
+                                self.score = 0
+                                if self.debug_mode and self.sel_level == debug_landing_slot:
+                                    self.level_num = 6
+                                    self._start_landing_direct = True
+                                else:
+                                    self.level_num = self.sel_level
+                                    self._start_landing_direct = False
                                 self._load_level(); self.state="playing"
 
                     elif self.state=="playing":
                         # Wormhole: thrust is polled per-frame, no jump events needed
-                        if not self.wormhole:
+                        if self.wormhole:
+                            if k == pygame.K_l:
+                                self.wormhole.toggle_landing_gear()
+                        else:
                             if k in (pygame.K_SPACE,pygame.K_UP,pygame.K_w):
                                 prev_jumps=self.player.jumps
                                 self.player.jump(self.particles)
@@ -1544,6 +2095,7 @@ class Game:
                                 self.sel_level=self.level_num
                                 if self.rocket_ch: self.rocket_ch.stop()
                                 if self.music_ch:  self.music_ch.fadeout(300)
+                                if self.celebr_ch: self.celebr_ch.fadeout(300)
                                 self.level_num=1; self._load_level()
                                 self.state="level_select"
                             elif self.state=="level_clear":
@@ -1554,6 +2106,7 @@ class Game:
                                 self._load_level(); self.state="playing"
                             elif self.state=="win":
                                 if self.music_ch: self.music_ch.fadeout(400)
+                                if self.celebr_ch: self.celebr_ch.fadeout(300)
                                 self.state="menu"
 
             if   self.state=="menu":         self._draw_menu()
